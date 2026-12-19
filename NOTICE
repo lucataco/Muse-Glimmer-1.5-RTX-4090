@@ -1,0 +1,24 @@
+Third-Party Notices
+===================
+
+This recipe builds on and references the following projects and pull requests:
+
+1. llama.cpp (MIT License)
+   https://github.com/ggml-org/llama.cpp
+   Pinned base commit: e922afc6e (includes Muse Glimmer 1.5 vision/video PR #35153).
+
+2. Bundled upstream llama.cpp pull requests (MIT License, pending merge upstream):
+   - patches/0001-pr35154-swa-kv-cache-types.patch
+     https://github.com/ggml-org/llama.cpp/pull/35154
+     Adds --cache-type-k-swa / --cache-type-v-swa for hybrid SWA KV caches.
+   - patches/0002-pr31802-fused-mma-kv-dequant.patch
+     https://github.com/ggml-org/llama.cpp/pull/31802
+     Fused quantized KV dequantization in CUDA MMA FlashAttention kernels.
+     (Test-suite hunk trimmed so plain `git apply` succeeds on commit e922afc6e.)
+   - patches/0003-pr35113-q41-kv-rows-fallback.patch
+     https://github.com/ggml-org/llama.cpp/pull/35113
+     Per-row FP16 KV conversion fallback for q4_1/q5_0/q5_1/bf16 with kv_rows.
+
+3. Muse Glimmer 1.5 30B Weights & DFlash-2 Drafter (Apache 2.0 License)
+   https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF
+   Meta Superintelligence Labs. No weights are stored in this repository.

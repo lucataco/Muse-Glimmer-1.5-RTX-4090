@@ -1,0 +1,355 @@
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd984..3c013adcf 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -8,6 +8,9 @@
+ #include "ggml.h"
+ 
+ #include <algorithm>
++#if defined(__AVX2__)
++#include <immintrin.h>
++#endif
+ #include <cctype>
+ #include <climits>
+ #include <cmath>
+@@ -125,6 +128,9 @@ struct common_sampler {
+     // for rejection sampling; independent of the draft, or the target distribution is not preserved
+     std::mt19937 rng;
+ 
++    // if > 0, top_k is the first active filter in the chain (no logit_bias/penalties/dry/top_n_sigma before it)
++    int32_t fast_top_k = 0;
++
+     void reset() {
+         prev.clear();
+ 
+@@ -156,6 +162,51 @@ struct common_sampler {
+         } else {
+             const auto * logits = llama_get_logits_ith(ctx, idx);
+             GGML_ASSERT(logits != nullptr);
++            if (fast_top_k > 0 && fast_top_k < n_vocab && !grmr && !rbudget) {
++                const int32_t k = fast_top_k;
++                cur.resize(k);
++                for (int32_t i = 0; i < k; ++i) {
++                    cur[i] = llama_token_data{i, logits[i], 0.0f};
++                }
++                // min-heap by logit (smallest at cur[0]; ties: larger id at root so smaller id stays)
++                auto min_comp = [](const llama_token_data & a, const llama_token_data & b) {
++                    return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
++                };
++                std::make_heap(cur.begin(), cur.end(), min_comp);
++                float thresh = cur[0].logit;
++                auto push_candidate = [&](int32_t id, float val) {
++                    if (val > thresh) {
++                        std::pop_heap(cur.begin(), cur.end(), min_comp);
++                        cur[k - 1] = llama_token_data{id, val, 0.0f};
++                        std::push_heap(cur.begin(), cur.end(), min_comp);
++                        thresh = cur[0].logit;
++                    }
++                };
++                int32_t i = k;
++#if defined(__AVX2__)
++                __m256 vthresh = _mm256_set1_ps(thresh);
++                for (; i + 8 <= n_vocab; i += 8) {
++                    const __m256 v = _mm256_loadu_ps(logits + i);
++                    int mask = _mm256_movemask_ps(_mm256_cmp_ps(v, vthresh, _CMP_GT_OQ));
++                    if (__builtin_expect(mask != 0, 0)) {
++                        while (mask) {
++                            const int bit = __builtin_ctz(mask);
++                            mask &= mask - 1;
++                            push_candidate(i + bit, logits[i + bit]);
++                        }
++                        vthresh = _mm256_set1_ps(thresh);
++                    }
++                }
++#endif
++                for (; i < n_vocab; ++i) {
++                    push_candidate(i, logits[i]);
++                }
++                std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
++                    return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
++                });
++                cur_p = { cur.data(), cur.size(), -1, true };
++                return;
++            }
+             cur.resize(n_vocab);
+             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+@@ -334,6 +385,7 @@ struct common_sampler * common_sampler_init(
+         }
+     }
+ 
++    bool has_logit_bias = false;
+     // logit bias: user biases + model suppress tokens (-INFINITY)
+     {
+         std::vector<llama_logit_bias> merged = params.logit_bias;
+@@ -345,6 +397,7 @@ struct common_sampler * common_sampler_init(
+         }
+ 
+         if (!merged.empty()) {
++            has_logit_bias = true;
+             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
+         }
+     }
+@@ -439,16 +492,44 @@ struct common_sampler * common_sampler_init(
+         params.backend_sampling = false;
+     }
+ 
++    int32_t fast_top_k = 0;
++    if (params.mirostat == 0 && !has_logit_bias && !grmr && !rbudget) {
++        for (const auto & cnstr : params.samplers) {
++            if (cnstr == COMMON_SAMPLER_TYPE_TOP_K) {
++                if (params.top_k > 0 && params.top_k <= 256) {
++                    fast_top_k = params.top_k;
++                }
++                break;
++            } else if (cnstr == COMMON_SAMPLER_TYPE_PENALTIES) {
++                if (params.penalty_last_n != 0 &&
++                    (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) {
++                    break;
++                }
++            } else if (cnstr == COMMON_SAMPLER_TYPE_DRY) {
++                if (params.dry_multiplier != 0.0f) {
++                    break;
++                }
++            } else if (cnstr == COMMON_SAMPLER_TYPE_TOP_N_SIGMA) {
++                if (params.top_n_sigma > 0.0f) {
++                    break;
++                }
++            } else {
++                break;
++            }
++        }
++    }
++
+     auto * result = new common_sampler {
+-        /* .params  = */ params,
+-        /* .grmr    = */ grmr,
+-        /* .rbudget = */ rbudget,
+-        /* .chain   = */ chain,
+-        /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
+-        /* .cur     = */ {},
+-        /* .cur_p   = */ {},
++        /* .params     = */ params,
++        /* .grmr       = */ grmr,
++        /* .rbudget    = */ rbudget,
++        /* .chain      = */ chain,
++        /* .prev       = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
++        /* .cur        = */ {},
++        /* .cur_p      = */ {},
+         // mix it, the chain and the draft are seeded from this one too
+-        /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
++        /* .rng        = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
++        /* .fast_top_k = */ fast_top_k,
+     };
+ 
+     return result;
+@@ -531,8 +612,9 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
+         /* .prev    = */ gsmpl->prev,
+         /* .cur     = */ gsmpl->cur,
+-        /* .cur_p   = */ gsmpl->cur_p,
+-        /* .rng     = */ gsmpl->rng,
++        /* .cur_p      = */ gsmpl->cur_p,
++        /* .rng        = */ gsmpl->rng,
++        /* .fast_top_k = */ gsmpl->fast_top_k,
+     };
+ }
+ 
+@@ -549,6 +631,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+     llama_sampler_copy(src->chain,   dst->chain);
+ 
+     dst->params     = src->params;
++    dst->fast_top_k = src->fast_top_k;
+     dst->prev       = src->prev;
+     dst->cur        = src->cur;
+     dst->cur_p      = src->cur_p;
+diff --git a/ggml/src/ggml-cuda/fattn-fused-load.cuh b/ggml/src/ggml-cuda/fattn-fused-load.cuh
+index daaf0ba6d..48fc783b5 100644
+--- a/ggml/src/ggml-cuda/fattn-fused-load.cuh
++++ b/ggml/src/ggml-cuda/fattn-fused-load.cuh
+@@ -17,22 +17,26 @@ constexpr int FATTN_MMA_FUSED_NONE = 0;
+ constexpr int FATTN_MMA_FUSED_Q8_0 = 1;
+ constexpr int FATTN_MMA_FUSED_Q4_0 = 2;
+ constexpr int FATTN_MMA_FUSED_F8_E4M3 = 3;
+-// All three block types cover 32 values per block; f8_e4m3 is 1 B/value, its cache scale applied outside the FA op.
++constexpr int FATTN_MMA_FUSED_Q4_1 = 4;
++// All four block types cover 32 values per block; f8_e4m3 is 1 B/value, its cache scale applied outside the FA op.
+ constexpr int FATTN_MMA_Q8_0_BLOCK_BYTES = 34;
+ constexpr int FATTN_MMA_Q4_0_BLOCK_BYTES = 18;
+ constexpr int FATTN_MMA_F8_E4M3_BLOCK_BYTES = 32;
++constexpr int FATTN_MMA_Q4_1_BLOCK_BYTES = 20;
+ // Staging row bytes per fused type, single source of truth for the load / dequant / alloc-predictor sites.
+ static constexpr __host__ __device__ inline int ggml_cuda_fattn_mma_fused_block_bytes(const int fused) {
+     return fused == FATTN_MMA_FUSED_Q4_0 ? FATTN_MMA_Q4_0_BLOCK_BYTES :
++           fused == FATTN_MMA_FUSED_Q4_1 ? FATTN_MMA_Q4_1_BLOCK_BYTES :
+            fused == FATTN_MMA_FUSED_F8_E4M3 ? FATTN_MMA_F8_E4M3_BLOCK_BYTES : FATTN_MMA_Q8_0_BLOCK_BYTES;
+ }
+ // Maps a cache type to its fused kernel template arg (the gate rejects anything else up front).
+ static constexpr __host__ __device__ inline int ggml_cuda_fattn_mma_fused_type_from_ggml(const ggml_type type) {
+     return type == GGML_TYPE_Q4_0 ? FATTN_MMA_FUSED_Q4_0 :
++           type == GGML_TYPE_Q4_1 ? FATTN_MMA_FUSED_Q4_1 :
+            type == GGML_TYPE_F8_E4M3 ? FATTN_MMA_FUSED_F8_E4M3 : FATTN_MMA_FUSED_Q8_0;
+ }
+ static bool ggml_cuda_fattn_mma_fused_type_supported(const ggml_type type) {
+-    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_F8_E4M3;
++    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_F8_E4M3;
+ }
+ // Pipelined fused staging: two half-chunks in two slots, same total bytes as one chunk slot (smem and alloc predictor unchanged).
+ // The half-chunk row must be whole blocks and 16 B aligned: 8 B cp.async staging (q8_0/q4_0) measured slower than the wait it hides.
+@@ -63,10 +67,12 @@ static __device__ __forceinline__ char * flash_attn_ext_f16_stage(half * const _
+ struct fattn_src_q8_0 {};
+ struct fattn_src_q4_0 {};
+ struct fattn_src_f8_e4m3 {};
++struct fattn_src_q4_1 {};
+ template <int fused> struct fattn_src_of;
+ template <> struct fattn_src_of<FATTN_MMA_FUSED_Q8_0>    { using type = fattn_src_q8_0; };
+ template <> struct fattn_src_of<FATTN_MMA_FUSED_Q4_0>    { using type = fattn_src_q4_0; };
+ template <> struct fattn_src_of<FATTN_MMA_FUSED_F8_E4M3> { using type = fattn_src_f8_e4m3; };
++template <> struct fattn_src_of<FATTN_MMA_FUSED_Q4_1>    { using type = fattn_src_q4_1; };
+ 
+ namespace fattn_fused_detail {
+ // Loads a tile of raw quantized data into the shared memory staging area, to be dequantized into an f16 tile once arrived.
+@@ -296,6 +302,57 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_as
+     }
+ };
+ 
++
++template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check,
++          bool use_sparse, bool KV_indirection, bool use_swizzle>
++struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check,
++        use_sparse, KV_indirection, use_swizzle, fattn_src_q4_1, half2> {
++    static_assert(use_cp_async, "fused staging requires cp.async");
++    static constexpr int D2 = J / 2;
++
++    static __device__ __forceinline__ void stage(
++            const char * const __restrict__ KV, char * const __restrict__ stage, const int stride_KV,
++            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
++        fattn_fused_detail::stage<D2, FATTN_MMA_Q4_1_BLOCK_BYTES, nwarps, I, use_sparse, KV_indirection>(
++            KV, stage, stride_KV, k_VKQ_0, i_sup, indices);
++    }
++    // Q4_1 blocks are 20 B (4 B half2 dm + 16 B qs): always 4-byte aligned, and 128-dim rows (80 B) are 16-byte aligned.
++    static __device__ __forceinline__ void dequant(
++            const char * const __restrict__ stage, half2 * const __restrict__ tile, const int blk_off = 0) {
++        constexpr int warp_size_v = ggml_cuda_get_physical_warp_size();
++        constexpr int nblk = D2 / 16; // q4_1 blocks per row, 32 values each
++        constexpr int row_bytes = nblk * FATTN_MMA_Q4_1_BLOCK_BYTES;
++        const half2 bias1024 = __floats2half2_rn(1024.0f, 1024.0f);
++#pragma unroll
++        for (int u = threadIdx.y*warp_size_v + threadIdx.x; u < I*nblk; u += nwarps*warp_size_v) {
++            const int i = u / nblk;
++            const int j = u % nblk;
++            const char * const b = stage + i*row_bytes + j*FATTN_MMA_Q4_1_BLOCK_BYTES;
++            const half2 dm = *(const half2 *) b;
++            const half2 dd = __half2half2(dm.x);
++            const half2 mm = __half2half2(dm.y);
++            const uint32_t * const w32 = (const uint32_t *) (b + 4);
++            uint32_t w[4];
++#pragma unroll
++            for (int k = 0; k < 4; ++k) w[k] = w32[k];
++#pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                alignas(16) half2 vals[4];
++#pragma unroll
++                for (int e = 0; e < 2; ++e) {
++                    const uint32_t f = w[2*(q & 1) + e];
++                    const uint32_t nib = q < 2 ? (f & 0x0F0F0F0Fu) : ((f >> 4) & 0x0F0F0F0Fu);
++                    const uint32_t bits0 = __byte_perm(nib, 0x64006400u, 0x7170);
++                    const uint32_t bits1 = __byte_perm(nib, 0x64006400u, 0x7372);
++                    vals[2*e + 0] = __hfma2(__hsub2(*(const half2 *) &bits0, bias1024), dd, mm);
++                    vals[2*e + 1] = __hfma2(__hsub2(*(const half2 *) &bits1, bias1024), dd, mm);
++                }
++                ggml_cuda_memcpy_1<16>(ggml_cuda_mma::swizzle<stride_tile>(tile, i*stride_tile + (4*(j + blk_off) + q)*4, i), vals);
++            }
++        }
++    }
++};
++
+ // Site-facing alias: the fused loader impl for one side (K or V) of the kernel. J is the tile chunk width in half2 values
+ // (2*D2), mirroring upstream's load_tile call convention; I is the KV rows per tile (nbatch_fa).
+ template <int warp_size, int fused, int nwarps, int I, int J, int stride_tile, bool use_sparse, bool KV_indirection, bool use_swizzle>
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index fcfafd16b..64b9e8b7d 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -2295,6 +2295,7 @@ static bool ggml_cuda_fattn_mma_f16_fused_q_supported(
+     const int align_V = fused_mode_ok ? align_req_of(V->type, DV) : 16;
+     return fused_mode_ok
+         && q_K && q_V
++        && ((K->type == GGML_TYPE_Q4_1) == (V->type == GGML_TYPE_Q4_1))
+         && K->nb[1] % align_K == 0 && K->nb[2] % align_K == 0 && K->nb[3] % align_K == 0
+         && V->nb[1] % align_V == 0 && V->nb[2] % align_V == 0 && V->nb[3] % align_V == 0
+         && (uintptr_t) K->data % align_K == 0 && (uintptr_t) V->data % align_V == 0;
+@@ -2313,6 +2314,16 @@ template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K, ggml_type t
+ static fattn_kernel_t ggml_cuda_fattn_mma_f16_fused_kernel_pick(const int fused_K, const int fused_V, const bool use_logit_softcap) {
+     // Per-side q8_0/q4_0/f8_e4m3 dequant combinations (K x V), indexed by fused_K/V - 1; the softcap-free table serves
+     // the sparse calls and the dense softcap-free ncols2 = 2/4 cells (see fused_q_supported).
++    if (fused_K == FATTN_MMA_FUSED_Q4_1) {
++        GGML_ASSERT(fused_V == FATTN_MMA_FUSED_Q4_1);
++        if constexpr (use_sparse || ncols2 != 8) {
++            GGML_ASSERT(!use_logit_softcap);
++            return FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q4_1, FATTN_MMA_FUSED_Q4_1);
++        } else {
++            constexpr fattn_kernel_t q4_1_sc[2] = FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q4_1, FATTN_MMA_FUSED_Q4_1);
++            return q4_1_sc[use_logit_softcap];
++        }
++    }
+     if constexpr (use_sparse || ncols2 != 8) {
+         GGML_ASSERT(!use_logit_softcap); // callers only reach this table for softcap-free ops (see above)
+         constexpr fattn_kernel_t fused_kernel_tab_nosc[3][3] = {
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index d8cd441a5..7e84e8544 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -197,7 +197,21 @@ static void llama_token_data_array_partial_sort_inplace(llama_token_data_array *
+     };
+ 
+     if (npartial <= 128) {
+-        std::partial_sort(cur_p->data, cur_p->data + npartial, cur_p->data + cur_p->size, comp);
++        if (npartial > 0 && cur_p->size > (size_t) npartial * 4) {
++            std::make_heap(cur_p->data, cur_p->data + npartial, comp);
++            float thresh = cur_p->data[0].logit;
++            for (size_t i = npartial; i < cur_p->size; ++i) {
++                if (cur_p->data[i].logit > thresh) {
++                    std::pop_heap(cur_p->data, cur_p->data + npartial, comp);
++                    std::swap(cur_p->data[npartial - 1], cur_p->data[i]);
++                    std::push_heap(cur_p->data, cur_p->data + npartial, comp);
++                    thresh = cur_p->data[0].logit;
++                }
++            }
++            std::sort(cur_p->data, cur_p->data + npartial, comp);
++        } else {
++            std::partial_sort(cur_p->data, cur_p->data + npartial, cur_p->data + cur_p->size, comp);
++        }
+ 
+         cur_p->size = npartial;
+         cur_p->sorted = true;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7907794b1..eb5b0ab45 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5349,7 +5349,12 @@ private:
+ 
+             // verify and try to accept the draft
+             {
+-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
++                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
++                const bool use_ckpt_tgt =
++                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
++
++                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
+ 
+                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+@@ -5376,11 +5381,6 @@ private:
+ 
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+ 
+-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+-                const bool use_ckpt_tgt =
+-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+-
+                 // check for partial draft acceptance
+                 if (n_rollback > 0) {
+                     if (use_ckpt_tgt) {

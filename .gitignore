@@ -1,0 +1,13 @@
+# Model weights & Hugging Face cache
+weights/
+hf/
+
+# Built llama.cpp checkout, build artifacts, binaries, and CUDA runtime libs
+llama.cpp/
+
+# Runtime logs, PID files, and local virtualenvs / secrets
+logs/
+.venv/
+.env
+__pycache__/
+*.pyc
